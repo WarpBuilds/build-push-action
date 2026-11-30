@@ -20,7 +20,7 @@ import {UploadResponse as UploadArtifactResponse} from '@docker/actions-toolkit/
 
 import * as context from './context.js';
 import * as stateHelper from './state-helper.js';
-import {WarpBuildRemoteBuilders} from './warpbuild.js';
+import {remoteBuilderCacheEnv, WarpBuildRemoteBuilders} from './warpbuild.js';
 
 let remoteBuilders: WarpBuildRemoteBuilders;
 
@@ -115,12 +115,7 @@ actionsToolkit.run(
     core.debug(`buildCmd.command: ${buildCmd.command}`);
     core.debug(`buildCmd.args: ${JSON.stringify(buildCmd.args)}`);
 
-    // On a WarpBuild runner with Transparent Cache, ACTIONS_RESULTS_URL is a cache server on the
-    // runner VM. A builder on another machine cannot reach it, so a type=gha cache on one uses
-    // GitHub's own address, which the runner gives in WARPBUILD_GITHUB_RESULTS_URL.
-    const githubResultsURL = process.env.WARPBUILD_GITHUB_RESULTS_URL;
-    const builderIsElsewhere = ['remote', 'kubernetes', 'cloud'].includes(builder!.driver ?? '');
-    const remoteBuilderEnv = builderIsElsewhere && githubResultsURL ? {ACTIONS_RESULTS_URL: githubResultsURL} : {};
+    const remoteBuilderEnv = remoteBuilderCacheEnv(builder!.driver, process.env);
 
     let err: Error | undefined;
     await Exec.getExecOutput(buildCmd.command, buildCmd.args, {
