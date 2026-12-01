@@ -555,3 +555,16 @@ export class WarpBuildRemoteBuilders {
     }
   }
 }
+
+// On a WarpBuild runner with Transparent Cache, ACTIONS_RESULTS_URL and ACTIONS_CACHE_URL are a
+// cache server on the runner VM. A builder on another machine cannot reach it, so a type=gha cache
+// on one uses GitHub's own address, which the runner gives in WARPBUILD_GITHUB_RESULTS_URL. Older
+// buildx reads ACTIONS_CACHE_URL for the cache address, so it gets GitHub's address too. With no
+// such variable, or a builder on this machine, nothing changes.
+export function remoteBuilderCacheEnv(driver: string | undefined, env: NodeJS.ProcessEnv): Record<string, string> {
+  const githubResultsURL = env.WARPBUILD_GITHUB_RESULTS_URL;
+  if (!githubResultsURL || !['remote', 'kubernetes', 'cloud'].includes(driver ?? '')) {
+    return {};
+  }
+  return {ACTIONS_RESULTS_URL: githubResultsURL, ACTIONS_CACHE_URL: githubResultsURL};
+}
