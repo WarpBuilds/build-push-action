@@ -45,58 +45,64 @@ actionsToolkit.run(
     // because the setupBuilders() method will wait for it if needed
     remoteBuilders.assignBuilder();
 
-    await core.group(`GitHub Actions runtime token ACs`, async () => {
-      try {
-        await GitHub.printActionsRuntimeTokenACs();
-      } catch (e) {
-        core.warning(e.message);
-      }
-    });
-
-    await core.group(`Docker info`, async () => {
-      try {
-        await Docker.printVersion();
-        await Docker.printInfo();
-      } catch (e) {
-        core.info(e.message);
-      }
-    });
-
-    await core.group(`Proxy configuration`, async () => {
-      let dockerConfig: ConfigFile | undefined;
-      let dockerConfigMalformed = false;
-      try {
-        dockerConfig = await Docker.configFile();
-      } catch (e) {
-        dockerConfigMalformed = true;
-        core.warning(`Unable to parse config file ${path.join(Docker.configDir, 'config.json')}: ${e}`);
-      }
-      if (dockerConfig && dockerConfig.proxies) {
-        for (const host in dockerConfig.proxies) {
-          let prefix = '';
-          if (Object.keys(dockerConfig.proxies).length > 1) {
-            prefix = '  ';
-            core.info(host);
-          }
-          for (const key in dockerConfig.proxies[host]) {
-            core.info(`${prefix}${key}: ${dockerConfig.proxies[host][key]}`);
-          }
+    try {
+      await core.group(`GitHub Actions runtime token ACs`, async () => {
+        try {
+          await GitHub.printActionsRuntimeTokenACs();
+        } catch (e) {
+          core.warning(e.message);
         }
-      } else if (!dockerConfigMalformed) {
-        core.info('No proxy configuration found');
+      });
+
+      await core.group(`Docker info`, async () => {
+        try {
+          await Docker.printVersion();
+          await Docker.printInfo();
+        } catch (e) {
+          core.info(e.message);
+        }
+      });
+
+      await core.group(`Proxy configuration`, async () => {
+        let dockerConfig: ConfigFile | undefined;
+        let dockerConfigMalformed = false;
+        try {
+          dockerConfig = await Docker.configFile();
+        } catch (e) {
+          dockerConfigMalformed = true;
+          core.warning(`Unable to parse config file ${path.join(Docker.configDir, 'config.json')}: ${e}`);
+        }
+        if (dockerConfig && dockerConfig.proxies) {
+          for (const host in dockerConfig.proxies) {
+            let prefix = '';
+            if (Object.keys(dockerConfig.proxies).length > 1) {
+              prefix = '  ';
+              core.info(host);
+            }
+            for (const key in dockerConfig.proxies[host]) {
+              core.info(`${prefix}${key}: ${dockerConfig.proxies[host][key]}`);
+            }
+          }
+        } else if (!dockerConfigMalformed) {
+          core.info('No proxy configuration found');
+        }
+      });
+
+      if (!(await toolkit.buildx.isAvailable())) {
+        await remoteBuilders.cancelAssignment();
+        core.setFailed(`Docker buildx is required. See https://github.com/docker/setup-buildx-action to set up buildx.`);
+        return;
       }
-    });
 
-    if (!(await toolkit.buildx.isAvailable())) {
-      core.setFailed(`Docker buildx is required. See https://github.com/docker/setup-buildx-action to set up buildx.`);
-      return;
+      stateHelper.setTmpDir(Context.tmpDir());
+
+      await core.group(`Buildx version`, async () => {
+        await toolkit.buildx.printVersion();
+      });
+    } catch (e) {
+      await remoteBuilders.cancelAssignment();
+      throw e;
     }
-
-    stateHelper.setTmpDir(Context.tmpDir());
-
-    await core.group(`Buildx version`, async () => {
-      await toolkit.buildx.printVersion();
-    });
 
     await remoteBuilders.setupBuilders();
 

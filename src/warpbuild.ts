@@ -40,6 +40,60 @@ interface CleanupState {
   certDirs: string[];
 }
 
+export class WarpBuildApiError extends Error {
+  public readonly statusCode?: number;
+  public readonly retryable: boolean;
+
+  constructor(message: string, options: {statusCode?: number; retryable: boolean; cause?: unknown}) {
+    super(message, options.cause !== undefined ? {cause: options.cause} : undefined);
+    this.name = 'WarpBuildApiError';
+    this.statusCode = options.statusCode;
+    this.retryable = options.retryable;
+  }
+}
+
+function isRetryableHttpStatus(statusCode: number): boolean {
+  return statusCode === 409 || statusCode === 429 || (statusCode >= 500 && statusCode !== 501 && statusCode !== 505);
+}
+
+async function readErrorMessage(response: Response, fallback = 'Unknown error'): Promise<{message: string; data: unknown}> {
+  const data = await response.json().catch(() => ({message: fallback}));
+  if (data && typeof data === 'object') {
+    const record = data as {description?: unknown; message?: unknown};
+    if (typeof record.description === 'string' && record.description.trim()) {
+      return {message: record.description, data};
+    }
+    if (typeof record.message === 'string' && record.message.trim()) {
+      return {message: record.message, data};
+    }
+  }
+  return {message: fallback, data};
+}
+
+function parseRetryAfterMs(headerValue: string | null): number | null {
+  if (!headerValue) {
+    return null;
+  }
+
+  const trimmed = headerValue.trim();
+  if (!trimmed) {
+    return null;
+  }
+
+  if (/^\d+$/.test(trimmed)) {
+    return Number(trimmed) * 1000;
+  }
+
+  if (typeof Date.parse === 'function') {
+    const parsedTime = Date.parse(trimmed);
+    if (!Number.isNaN(parsedTime)) {
+      return Math.max(0, parsedTime - Date.now());
+    }
+  }
+
+  return null;
+}
+
 export class WarpBuildRemoteBuilders {
   private readonly profileNames: string[];
   private readonly apiKey?: string;
@@ -52,9 +106,14 @@ export class WarpBuildRemoteBuilders {
   private builderInstances: BuilderInstance[] = [];
   private certDirs: string[] = [];
   private assignmentPromise: Promise<void> | null = null;
+  private assignmentCancelled = false;
+  private sleepAbortController: AbortController | null = null;
 
   constructor(config: BuilderConfig) {
-    this.profileNames = config.profileNames.split(',');
+    this.profileNames = (config.profileNames || '')
+      .split(',')
+      .map(profile => profile.trim())
+      .filter(Boolean);
     this.apiKey = config.apiKey;
     this.timeout = config.timeout || 600000; // Default timeout 600 seconds
     this.scriptStartTime = Date.now();
@@ -136,14 +195,14 @@ export class WarpBuildRemoteBuilders {
     await core.group(`Checking required tools`, async () => {
       try {
         await execAsync('which jq');
-        core.debug('✓ jq is installed');
+        core.debug('âœ“ jq is installed');
       } catch {
         throw new Error('jq is not installed. Please install jq to use this action.');
       }
 
       try {
         await execAsync('which curl');
-        core.debug('✓ curl is installed');
+        core.debug('âœ“ curl is installed');
       } catch {
         throw new Error('curl is not installed. Please install curl to use this action.');
       }
@@ -155,9 +214,59 @@ export class WarpBuildRemoteBuilders {
    * This method can be called separately and other tasks can run in parallel
    */
   public assignBuilder(): Promise<void> {
-    // Store the promise so that setupBuilders() can wait for it if needed
-    this.assignmentPromise = this._assignBuilder();
+    if (!this.assignmentPromise) {
+      this.assignmentCancelled = false;
+      // Store the promise so that setupBuilders() can wait for it if needed
+      this.assignmentPromise = this._assignBuilder();
+      // Assignment can fail while main.ts performs parallel Docker checks.
+      // Observe it immediately; setupBuilders() still awaits the original promise.
+      this.assignmentPromise.catch(() => {});
+    }
     return this.assignmentPromise;
+  }
+
+  /**
+   * Stop further assignment retry attempts when the caller aborts before setupBuilders().
+   * Awaits any in-flight request so an already-allocated remote builder still saves cleanup state.
+   */
+  public async cancelAssignment(): Promise<void> {
+    this.assignmentCancelled = true;
+    this.sleepAbortController?.abort();
+    if (this.assignmentPromise) {
+      await this.assignmentPromise.catch(() => {});
+    }
+  }
+
+  /**
+   * Sleep for the given duration unless assignment has been cancelled
+   */
+  private async sleep(ms: number): Promise<boolean> {
+    if (this.assignmentCancelled) {
+      return false;
+    }
+
+    const controller = new AbortController();
+    this.sleepAbortController = controller;
+
+    return await new Promise<boolean>(resolve => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        if (this.sleepAbortController === controller) {
+          this.sleepAbortController = null;
+        }
+        resolve(false);
+      };
+
+      const timer = setTimeout(() => {
+        controller.signal.removeEventListener('abort', onAbort);
+        if (this.sleepAbortController === controller) {
+          this.sleepAbortController = null;
+        }
+        resolve(!this.assignmentCancelled);
+      }, ms);
+
+      controller.signal.addEventListener('abort', onAbort, {once: true});
+    });
   }
 
   /**
@@ -170,8 +279,12 @@ export class WarpBuildRemoteBuilders {
 
     await core.group(`Assigning WarpBuild builders for profile ${this.profileNames}`, async () => {
       for (const profileName of this.profileNames) {
+        if (this.assignmentCancelled) {
+          throw new WarpBuildApiError('Builder assignment cancelled', {retryable: false});
+        }
+
         core.info(`Assigning builder for profile ${profileName}`);
-        while (this.checkGlobalTimeoutNotExceeded()) {
+        while (!this.assignmentCancelled && this.checkGlobalTimeoutNotExceeded()) {
           retryCount++;
 
           try {
@@ -190,41 +303,77 @@ export class WarpBuildRemoteBuilders {
 
             if (!response.ok) {
               const statusCode = response.status;
-
-              const errorData = await response.json().catch(() => ({message: 'Unknown error'}));
+              const {message, data: errorData} = await readErrorMessage(response, 'Unknown error');
 
               // Determine if we should retry based on status code
-              if (statusCode >= 500 || statusCode === 409 || statusCode === 429) {
-                core.warning(`${errorData.description || errorData.message || 'Assign builder failed'}`);
-                core.info(`Waiting ${staticWait / 1000} seconds before next attempt...`);
-                await new Promise(resolve => setTimeout(resolve, staticWait));
+              if (isRetryableHttpStatus(statusCode)) {
+                core.warning(`${message === 'Unknown error' ? 'Assign builder failed' : message}`);
+                const retryAfterMs = statusCode === 429 || statusCode === 503 ? parseRetryAfterMs(response.headers?.get('retry-after') ?? null) : null;
+                if (retryAfterMs !== null) {
+                  const remainingMs = this.timeout - (Date.now() - this.scriptStartTime);
+                  if (retryAfterMs > remainingMs) {
+                    core.warning(`Retry-After (${retryAfterMs}ms) exceeds remaining timeout (${Math.max(0, remainingMs)}ms)`);
+                    break;
+                  }
+                }
+                const waitMs = retryAfterMs ?? staticWait;
+                core.info(`Waiting ${waitMs / 1000} seconds before next attempt...`);
+                if (!(await this.sleep(waitMs))) {
+                  break;
+                }
                 continue;
               }
 
               // Not a retriable error
               core.debug(`Error data: ${JSON.stringify(errorData)}`);
-              throw new Error(`HTTP ${statusCode}: ${errorData.description || errorData.message || 'Unknown error'}`);
+              throw new WarpBuildApiError(`HTTP ${statusCode}: ${message}`, {
+                statusCode,
+                retryable: false
+              });
             }
 
-            const data = (await response.json()) as AssignBuilderResponse;
-
-            if (!data.builder_instances || data.builder_instances.length === 0) {
-              throw new Error('No builder instances assigned');
+            let data: AssignBuilderResponse;
+            try {
+              data = (await response.json()) as AssignBuilderResponse;
+            } catch (parseError) {
+              // The server already responded 2xx; retrying could duplicate allocations if not deduplicated.
+              throw new WarpBuildApiError(`HTTP ${response.status}: Failed to parse builder assignment response; a builder may have been assigned remotely`, {
+                statusCode: response.status,
+                retryable: false,
+                cause: parseError
+              });
             }
 
-            core.info(`✓ Successfully assigned ${data.builder_instances.length} builder(s) after ${retryCount} attempts`);
+            if (!data || !Array.isArray(data.builder_instances) || data.builder_instances.length === 0) {
+              throw new WarpBuildApiError('No builder instances assigned', {
+                statusCode: response.status,
+                retryable: false
+              });
+            }
+
+            core.info(`âœ“ Successfully assigned ${data.builder_instances.length} builder(s) after ${retryCount} attempts`);
             this.builderInstances = data.builder_instances;
             this.saveState();
             return;
           } catch (error) {
-            if (error instanceof Error && error.message.startsWith('API Error:')) {
+            if (error instanceof WarpBuildApiError && !error.retryable) {
               throw error; // Re-throw non-retriable errors
+            }
+
+            if (this.assignmentCancelled) {
+              break;
             }
 
             core.warning(`Request error: ${error}`);
             core.info(`Waiting ${staticWait / 1000} seconds before next attempt...`);
-            await new Promise(resolve => setTimeout(resolve, staticWait));
+            if (!(await this.sleep(staticWait))) {
+              break;
+            }
           }
+        }
+
+        if (this.assignmentCancelled) {
+          throw new WarpBuildApiError('Builder assignment cancelled', {retryable: false});
         }
 
         //Reset script start time after each profile
@@ -296,7 +445,7 @@ export class WarpBuildRemoteBuilders {
    * Validate required inputs
    */
   private validateInputs(): void {
-    if (!this.profileNames) {
+    if (this.profileNames.length === 0) {
       throw new Error('Profile name is required');
     }
 
@@ -319,25 +468,39 @@ export class WarpBuildRemoteBuilders {
         });
 
         if (!response.ok) {
-          const errorData = await response.json().catch(() => ({message: 'Unknown error'}));
-          throw new Error(`${errorData.description || errorData.message || 'Unknown error'}`);
+          const statusCode = response.status;
+          const {message} = await readErrorMessage(response, 'Unknown error');
+          if (!isRetryableHttpStatus(statusCode)) {
+            throw new WarpBuildApiError(`HTTP ${statusCode}: ${message}`, {
+              statusCode,
+              retryable: false
+            });
+          }
+          throw new Error(message);
         }
 
         const details = (await response.json()) as BuilderDetailsResponse;
 
         if (details.status === 'ready') {
-          if (!details.metadata.host) {
-            throw new Error(`Builder ${builderId} is ready but host information is missing`);
+          if (!details.metadata?.host) {
+            throw new WarpBuildApiError(`Builder ${builderId} is ready but host information is missing`, {
+              retryable: false
+            });
           }
 
           core.debug(`Builder ${builderId} is ready`);
           return details;
         } else if (details.status === 'failed') {
-          throw new Error(`Builder ${builderId} failed to initialize`);
+          throw new WarpBuildApiError(`Builder ${builderId} failed to initialize`, {
+            retryable: false
+          });
         }
 
         core.debug(`Builder ${builderId} status: ${details.status}. Waiting...`);
       } catch (error) {
+        if (error instanceof WarpBuildApiError && !error.retryable) {
+          throw error;
+        }
         core.warning(`Error getting builder details: ${error}`);
       }
 
